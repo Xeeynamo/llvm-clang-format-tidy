@@ -1,0 +1,67 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile]
+  workflow_dispatch:
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract LLVM version from Dockerfile
+        id: llvm
+        run: |
+          version=$(grep 'ENV LLVM_VERSION=' Dockerfile | cut -d= -f2)
+          echo "tag=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: clang-tools:build
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract binaries
+        run: |
+          id=$(docker create --entrypoint "" clang-tools:build /bin/sh)
+          docker cp "$id:/clang-format" ./clang-format
+          docker cp "$id:/clang-tidy"   ./clang-tidy
+          docker rm "$id"
+
+      - name: Compress and checksum
+        run: |
+          xz -9 -k -T0 clang-format
+          xz -9 -k -T0 clang-tidy
+          sha256sum clang-format.xz > clang-format.xz.sha256
+          sha256sum clang-tidy.xz   > clang-tidy.xz.sha256
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.llvm.outputs.tag }}"
+          if gh release view "$tag" &>/dev/null; then
+            gh release upload "$tag" \
+              clang-format.xz clang-format.xz.sha256 \
+              clang-tidy.xz   clang-tidy.xz.sha256 \
+              --clobber
+          else
+            gh release create "$tag" \
+              --title "$tag" \
+              --notes "Statically compiled \`clang-format\` and \`clang-tidy\` for linux-x64, built from LLVM tag \`$tag\`." \
+              clang-format.xz clang-format.xz.sha256 \
+              clang-tidy.xz   clang-tidy.xz.sha256
+          fi
